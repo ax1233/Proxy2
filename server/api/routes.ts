@@ -680,16 +680,21 @@ export function createApiRouter(ctx: ApiContext): express.Router {
   });
 
   router.put('/proxy/credentials', requireAuth, (req, res) => {
-    if (ctx.store.isProxyAuthEnvManaged()) {
-      res.status(409).json({
-        error:
-          'Proxy credentials are managed via PROXY_USERNAME and PROXY_PASSWORD_HASH environment variables. Update them in Railway Variables and redeploy.',
-      });
-      return;
-    }
     const parsed = ProxyCredsSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid credentials' });
+      return;
+    }
+    if (ctx.store.isProxyAuthEnvManaged()) {
+      // Nothing is saved: return a hash of the submitted password to paste into Railway Variables.
+      const problem = ctx.store.getProxyAuthReason();
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(409).json({
+        error: `Proxy credentials are managed via PROXY_USERNAME and PROXY_PASSWORD_HASH environment variables, so nothing was saved. ${
+          problem || 'The current variables are valid and active.'
+        } To change them, set PROXY_USERNAME and the hash below in Railway Variables, then redeploy.`,
+        generatedPasswordHash: hashPassword(parsed.data.password),
+      });
       return;
     }
     ctx.store.setProxyCredentials(parsed.data.username, hashPassword(parsed.data.password));

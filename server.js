@@ -448,6 +448,61 @@ function redactSecret(value) {
   return `${value.slice(0, 2)}${"\u2022".repeat(Math.min(8, value.length - 4))}${value.slice(-2)}`;
 }
 
+// server/security/proxyAuthConfig.ts
+function describeHashProblem(value) {
+  if (!value) return "the value is empty";
+  if (/^["'`]|["'`]$/.test(value)) return "the value is wrapped in quotes; remove them";
+  if (/^PROXY_PASSWORD_HASH\s*=/i.test(value)) return 'the value includes "PROXY_PASSWORD_HASH="; keep only the part after it';
+  if (/^\$2[abxy]\$/.test(value)) return "this is a bcrypt hash; only scrypt is supported";
+  if (/^\$argon2/.test(value)) return "this is an argon2 hash; only scrypt is supported";
+  if (!value.startsWith("scrypt:")) return 'the value does not start with "scrypt:" (a plain password does not work here)';
+  const parts = value.split(":");
+  if (parts.length !== 3) return 'expected exactly three parts separated by ":"';
+  if (parts[1].length < 8 || /\s/.test(parts[1])) return "the salt is shorter than 8 characters or contains spaces";
+  if (parts[2].length !== 128) return `the key has ${parts[2].length} characters instead of 128 (truncated or padded)`;
+  return "the key contains non-hexadecimal characters";
+}
+function resolveProxyAuth(env, stored) {
+  const fromEnv = Boolean(env.username || env.passwordHash);
+  const source = fromEnv ? "env" : "dashboard";
+  const { username, passwordHash } = fromEnv ? env : stored;
+  const name = username.trim();
+  const closed = (state, from = source) => ({
+    state,
+    source: from,
+    username: "",
+    passwordHash: null
+  });
+  if (!name && !passwordHash) return closed("missing", "none");
+  if (!name || !passwordHash) return closed("partial");
+  if (!isValidScryptHash(passwordHash)) return closed("invalid_hash");
+  return { state: "configured", source, username: name, passwordHash };
+}
+function proxyAuthReason(status, env) {
+  if (status.state === "configured") return "";
+  if (status.state === "invalid_hash") {
+    return status.source === "env" ? `PROXY_PASSWORD_HASH is set but invalid: ${describeHashProblem(env.passwordHash || "")}.` : "The stored dashboard password hash is invalid. Save the credentials again.";
+  }
+  if (status.state === "partial") {
+    if (status.source === "env") {
+      return `${env.username ? "PROXY_PASSWORD_HASH" : "PROXY_USERNAME"} is not set.`;
+    }
+    return "Stored dashboard credentials are incomplete. Save them again.";
+  }
+  return "PROXY_USERNAME and PROXY_PASSWORD_HASH are not set.";
+}
+function proxyAuthDiagnostics(status, env) {
+  const ready = status.state === "configured";
+  return [
+    `PROXY_USERNAME_PRESENT=${Boolean(env.username)}`,
+    `PROXY_PASSWORD_HASH_PRESENT=${Boolean(env.passwordHash)}`,
+    `PROXY_AUTH_INITIALIZED=${ready}`,
+    `PROXY_AUTH_SOURCE=${status.source}`,
+    "PROXY_AUTH_ALGORITHM=scrypt",
+    `PROXY_AUTH_STATUS=${ready ? "ready" : status.state}`
+  ];
+}
+
 // server/store.ts
 var DEFAULT_DATA_DIR = path.resolve(process.cwd(), "data");
 function createDefaultAdBlockConfig(enabledOverride) {
@@ -591,30 +646,20 @@ var StateStore = class {
   isProxyAuthEnvManaged() {
     return Boolean(this.env.proxyUsernameEnv || this.env.proxyPasswordHashEnv);
   }
+  envCredentials() {
+    return { username: this.env.proxyUsernameEnv, passwordHash: this.env.proxyPasswordHashEnv || null };
+  }
   getProxyAuthStatus() {
-    if (this.isProxyAuthEnvManaged()) {
-      const username2 = this.env.proxyUsernameEnv;
-      const passwordHash2 = this.env.proxyPasswordHashEnv || null;
-      if (!username2 || !passwordHash2) {
-        return { state: "partial", source: "env", username: "", passwordHash: null };
-      }
-      if (!isValidScryptHash(passwordHash2)) {
-        return { state: "invalid_hash", source: "env", username: "", passwordHash: null };
-      }
-      return { state: "configured", source: "env", username: username2, passwordHash: passwordHash2 };
-    }
-    const username = this.state.proxyUsername.trim();
-    const passwordHash = this.state.proxyPasswordHash;
-    if (!username && !passwordHash) {
-      return { state: "missing", source: "none", username: "", passwordHash: null };
-    }
-    if (!username || !passwordHash) {
-      return { state: "partial", source: "dashboard", username: "", passwordHash: null };
-    }
-    if (!isValidScryptHash(passwordHash)) {
-      return { state: "invalid_hash", source: "dashboard", username: "", passwordHash: null };
-    }
-    return { state: "configured", source: "dashboard", username, passwordHash };
+    return resolveProxyAuth(this.envCredentials(), {
+      username: this.state.proxyUsername,
+      passwordHash: this.state.proxyPasswordHash
+    });
+  }
+  getProxyAuthReason() {
+    return proxyAuthReason(this.getProxyAuthStatus(), this.envCredentials());
+  }
+  getProxyAuthDiagnostics() {
+    return proxyAuthDiagnostics(this.getProxyAuthStatus(), this.envCredentials());
   }
   setProxyCredentials(username, passwordHash) {
     if (this.isProxyAuthEnvManaged()) {
@@ -2572,7 +2617,7 @@ var HttpProxyServer = class {
     req.on("data", (chunk) => {
       this.deps.connectionManager.addBytes(conn.id, 0, chunk.length);
     });
-    req.on("close", () => {
+    res.on("close", () => {
       if (!res.writableEnded) {
         proxyReq.destroy();
         this.deps.connectionManager.remove(conn.id);
@@ -4824,15 +4869,18 @@ data: ${JSON.stringify({ timestamp: Date.now() })}
     });
   });
   router.put("/proxy/credentials", requireAuth, (req, res) => {
-    if (ctx.store.isProxyAuthEnvManaged()) {
-      res.status(409).json({
-        error: "Proxy credentials are managed via PROXY_USERNAME and PROXY_PASSWORD_HASH environment variables. Update them in Railway Variables and redeploy."
-      });
-      return;
-    }
     const parsed = ProxyCredsSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid credentials" });
+      return;
+    }
+    if (ctx.store.isProxyAuthEnvManaged()) {
+      const problem = ctx.store.getProxyAuthReason();
+      res.setHeader("Cache-Control", "no-store");
+      res.status(409).json({
+        error: `Proxy credentials are managed via PROXY_USERNAME and PROXY_PASSWORD_HASH environment variables, so nothing was saved. ${problem || "The current variables are valid and active."} To change them, set PROXY_USERNAME and the hash below in Railway Variables, then redeploy.`,
+        generatedPasswordHash: hashPassword(parsed.data.password)
+      });
       return;
     }
     ctx.store.setProxyCredentials(parsed.data.username, hashPassword(parsed.data.password));
@@ -5301,20 +5349,13 @@ async function bootstrap() {
   }
   const store = new StateStore(env);
   const state = store.getState();
-  const proxyAuth = store.getProxyAuthStatus();
-  if (proxyAuth.state === "configured") {
-    console.log(`[AX Proxy Gateway] Proxy authentication configured (source: ${proxyAuth.source}, method: scrypt)`);
-  } else if (proxyAuth.state === "invalid_hash") {
+  for (const line of store.getProxyAuthDiagnostics()) {
+    console.log(`[AX Proxy Gateway] ${line}`);
+  }
+  const proxyAuthProblem = store.getProxyAuthReason();
+  if (proxyAuthProblem) {
     console.warn(
-      "[AX Proxy Gateway] WARNING: PROXY_PASSWORD_HASH format is invalid (expected scrypt:<salt>:<128-hex>). Proxy auth remains closed (HTTP 503 / SOCKS5 0xFF)."
-    );
-  } else if (proxyAuth.state === "partial") {
-    console.warn(
-      "[AX Proxy Gateway] WARNING: Proxy credentials are incomplete. Set both PROXY_USERNAME and PROXY_PASSWORD_HASH. Proxy auth remains closed (HTTP 503 / SOCKS5 0xFF)."
-    );
-  } else {
-    console.warn(
-      "[AX Proxy Gateway] WARNING: Proxy credentials not configured. Set PROXY_USERNAME and PROXY_PASSWORD_HASH (or configure via dashboard). Proxy auth remains closed (HTTP 503 / SOCKS5 0xFF)."
+      `[AX Proxy Gateway] WARNING: ${proxyAuthProblem} Proxy auth remains closed (HTTP 503 / SOCKS5 0xFF).`
     );
   }
   const proxyPorts = [

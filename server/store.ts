@@ -10,16 +10,17 @@ import type {
 } from './types.ts';
 import type { EnvConfig } from './config.ts';
 import { isValidScryptHash } from './security/auth.ts';
+import {
+  proxyAuthDiagnostics,
+  proxyAuthReason,
+  resolveProxyAuth,
+  type CredentialPair,
+  type ProxyAuthSource,
+  type ProxyAuthState,
+  type ProxyAuthStatus,
+} from './security/proxyAuthConfig.ts';
 
-export type ProxyAuthState = 'configured' | 'missing' | 'partial' | 'invalid_hash';
-export type ProxyAuthSource = 'env' | 'dashboard' | 'none';
-
-export interface ProxyAuthStatus {
-  state: ProxyAuthState;
-  source: ProxyAuthSource;
-  username: string;
-  passwordHash: string | null;
-}
+export type { ProxyAuthSource, ProxyAuthState, ProxyAuthStatus };
 
 export interface PersistedState {
   schemaVersion: number;
@@ -220,31 +221,23 @@ export class StateStore {
     return Boolean(this.env.proxyUsernameEnv || this.env.proxyPasswordHashEnv);
   }
 
-  getProxyAuthStatus(): ProxyAuthStatus {
-    if (this.isProxyAuthEnvManaged()) {
-      const username = this.env.proxyUsernameEnv;
-      const passwordHash = this.env.proxyPasswordHashEnv || null;
-      if (!username || !passwordHash) {
-        return { state: 'partial', source: 'env', username: '', passwordHash: null };
-      }
-      if (!isValidScryptHash(passwordHash)) {
-        return { state: 'invalid_hash', source: 'env', username: '', passwordHash: null };
-      }
-      return { state: 'configured', source: 'env', username, passwordHash };
-    }
+  private envCredentials(): CredentialPair {
+    return { username: this.env.proxyUsernameEnv, passwordHash: this.env.proxyPasswordHashEnv || null };
+  }
 
-    const username = this.state.proxyUsername.trim();
-    const passwordHash = this.state.proxyPasswordHash;
-    if (!username && !passwordHash) {
-      return { state: 'missing', source: 'none', username: '', passwordHash: null };
-    }
-    if (!username || !passwordHash) {
-      return { state: 'partial', source: 'dashboard', username: '', passwordHash: null };
-    }
-    if (!isValidScryptHash(passwordHash)) {
-      return { state: 'invalid_hash', source: 'dashboard', username: '', passwordHash: null };
-    }
-    return { state: 'configured', source: 'dashboard', username, passwordHash };
+  getProxyAuthStatus(): ProxyAuthStatus {
+    return resolveProxyAuth(this.envCredentials(), {
+      username: this.state.proxyUsername,
+      passwordHash: this.state.proxyPasswordHash,
+    });
+  }
+
+  getProxyAuthReason(): string {
+    return proxyAuthReason(this.getProxyAuthStatus(), this.envCredentials());
+  }
+
+  getProxyAuthDiagnostics(): string[] {
+    return proxyAuthDiagnostics(this.getProxyAuthStatus(), this.envCredentials());
   }
 
   setProxyCredentials(username: string, passwordHash: string): void {

@@ -1,7 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import { Check, Copy, Play, RotateCw, Square } from 'lucide-react';
 import type { GatewayStatusPayload } from '../types';
-import { api } from '../lib/api';
+import { api, ApiError } from '../lib/api';
 
 interface ProxyManagerPageProps {
   status: GatewayStatusPayload;
@@ -26,6 +26,7 @@ export function ProxyManagerPage({
   const [password, setPassword] = useState('');
   const [credStatus, setCredStatus] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [savingCreds, setSavingCreds] = useState(false);
+  const [generatedHash, setGeneratedHash] = useState('');
 
   const selectedProto = status.protocols.find((p) => p.id === selectedProtoId) ?? status.protocols[0];
 
@@ -49,6 +50,7 @@ export function ProxyManagerPage({
   const handleSaveCreds = async (e: FormEvent) => {
     e.preventDefault();
     setCredStatus(null);
+    setGeneratedHash('');
     if (username.trim().length < 3 || password.length < 6) {
       setCredStatus({ kind: 'err', text: 'Username must be >= 3 chars and password >= 6 chars.' });
       return;
@@ -60,6 +62,10 @@ export function ProxyManagerPage({
       setCredStatus({ kind: 'ok', text: 'Proxy credentials updated and stored as scrypt hash.' });
       onReloadStatus();
     } catch (err) {
+      if (err instanceof ApiError && err.generatedPasswordHash) {
+        setGeneratedHash(err.generatedPasswordHash);
+        setPassword('');
+      }
       setCredStatus({ kind: 'err', text: err instanceof Error ? err.message : 'Failed to update credentials.' });
     } finally {
       setSavingCreds(false);
@@ -260,6 +266,20 @@ export function ProxyManagerPage({
               <p className={`text-xs ${credStatus.kind === 'ok' ? 'text-cyan-300' : 'text-rose-300'}`}>
                 {credStatus.text}
               </p>
+            )}
+
+            {generatedHash && (
+              <div className="space-y-2 rounded-md border border-slate-700 bg-[#080E1A] p-3">
+                <p className="text-xs text-slate-400">PROXY_PASSWORD_HASH for the password you just entered:</p>
+                <code className="block break-all font-mono text-[11px] text-slate-200">{generatedHash}</code>
+                <button
+                  type="button"
+                  onClick={() => copyText('generated-hash', generatedHash)}
+                  className="rounded-md border border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-cyan-500/50"
+                >
+                  {copiedKey === 'generated-hash' ? 'Copied' : 'Copy hash'}
+                </button>
+              </div>
             )}
 
             <button

@@ -54,20 +54,14 @@ async function bootstrap() {
 
   const store = new StateStore(env);
   const state = store.getState();
-  const proxyAuth = store.getProxyAuthStatus();
-  if (proxyAuth.state === 'configured') {
-    console.log(`[AX Proxy Gateway] Proxy authentication configured (source: ${proxyAuth.source}, method: scrypt)`);
-  } else if (proxyAuth.state === 'invalid_hash') {
+  // Resolved and reported before any proxy listener accepts connections.
+  for (const line of store.getProxyAuthDiagnostics()) {
+    console.log(`[AX Proxy Gateway] ${line}`);
+  }
+  const proxyAuthProblem = store.getProxyAuthReason();
+  if (proxyAuthProblem) {
     console.warn(
-      '[AX Proxy Gateway] WARNING: PROXY_PASSWORD_HASH format is invalid (expected scrypt:<salt>:<128-hex>). Proxy auth remains closed (HTTP 503 / SOCKS5 0xFF).',
-    );
-  } else if (proxyAuth.state === 'partial') {
-    console.warn(
-      '[AX Proxy Gateway] WARNING: Proxy credentials are incomplete. Set both PROXY_USERNAME and PROXY_PASSWORD_HASH. Proxy auth remains closed (HTTP 503 / SOCKS5 0xFF).',
-    );
-  } else {
-    console.warn(
-      '[AX Proxy Gateway] WARNING: Proxy credentials not configured. Set PROXY_USERNAME and PROXY_PASSWORD_HASH (or configure via dashboard). Proxy auth remains closed (HTTP 503 / SOCKS5 0xFF).',
+      `[AX Proxy Gateway] WARNING: ${proxyAuthProblem} Proxy auth remains closed (HTTP 503 / SOCKS5 0xFF).`,
     );
   }
 
