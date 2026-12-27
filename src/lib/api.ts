@@ -38,6 +38,15 @@ export function getAuthToken(): string | null {
   return memoryToken;
 }
 
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    public readonly generatedPasswordHash?: string,
+  ) {
+    super(message);
+  }
+}
+
 async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers);
   headers.set('X-Requested-With', 'AX-Dashboard');
@@ -54,13 +63,15 @@ async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
   });
   if (!response.ok) {
     let message = `Request failed (${response.status})`;
+    let generatedPasswordHash: string | undefined;
     try {
-      const errBody = (await response.json()) as { error?: string };
+      const errBody = (await response.json()) as { error?: string; generatedPasswordHash?: string };
       if (errBody.error) message = errBody.error;
+      generatedPasswordHash = errBody.generatedPasswordHash;
     } catch {
       // ignore parse failure
     }
-    throw new Error(message);
+    throw new ApiError(message, generatedPasswordHash);
   }
   return (await response.json()) as T;
 }

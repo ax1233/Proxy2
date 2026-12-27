@@ -313,7 +313,8 @@ export class HttpProxyServer {
     req.on('data', (chunk: Buffer) => {
       this.deps.connectionManager.addBytes(conn.id, 0, chunk.length);
     });
-    req.on('close', () => {
+    // Watch the response, not the request: a bodiless GET closes `req` before upstream replies.
+    res.on('close', () => {
       if (!res.writableEnded) {
         proxyReq.destroy();
         this.deps.connectionManager.remove(conn.id);
